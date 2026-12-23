@@ -1,0 +1,199 @@
+rules_version = '2';
+
+// HOLOCALL Phase 2 - Temporary WebRTC Signalling Rules (No-Auth Prototype)
+// NOTE: Because this prototype intentionally omits user accounts and authentication,
+// room codes alone do NOT provide production-grade access control.
+// Mitigations enforced here:
+//   1. High-entropy 8-character room codes (~40 bits via SecureRandom, unambiguous alphabet).
+//   2. Room listing strictly disabled (`allow list: if false`) to block enumeration.
+//   3. Bounded room expiration (`expiresAt`) enforced on create, update, and candidate writes.
+//   4. Single-write SDP offer/answer locks and single-receiver token binding (`receiverToken`).
+//   5. Terminal state locking (`REJECTED` and `ENDED` cannot be reopened or mutated).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidRoomId(roomId) {
+      return roomId is string &&
+             roomId.size() == 8 &&
+             roomId.matches('^[A-HJ-NP-Z2-9]{8}$');
+    }
+
+    function isValidToken(token) {
+      return token is string &&
+             token.size() >= 8 &&
+             token.size() <= 32 &&
+             token.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCallerTag(tag) {
+      return tag is string &&
+             tag.size() >= 3 &&
+             tag.size() <= 24;
+    }
+
+    function isValidCandidateId(candidateId) {
+      return candidateId is string &&
+             candidateId.size() >= 1 &&
+             candidateId.size() <= 128 &&
+             candidateId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSdp(sdpMap, expectedType) {
+      return sdpMap is map &&
+             sdpMap.keys().hasAll(['type', 'sdp']) &&
+             sdpMap.keys().hasOnly(['type', 'sdp']) &&
+             sdpMap.type is string &&
+             sdpMap.type == expectedType &&
+             sdpMap.sdp is string &&
+             sdpMap.sdp.size() > 0 &&
+             sdpMap.sdp.size() <= 20000;
+    }
+
+    function isValidStatus(status) {
+      return status is string &&
+             status in ['WAITING', 'RINGING', 'ACCEPTING', 'CONNECTING', 'CONNECTED', 'REJECTED', 'ENDED'];
+    }
+
+    function isNotExpired(data) {
+      return data.expiresAt is int &&
+             data.expiresAt >= request.time.toMillis();
+    }
+
+    function isValidRoom(data) {
+      return data.roomId is string &&
+             isValidRoomId(data.roomId) &&
+             isValidCallerTag(data.callerTag) &&
+             (!('receiverToken' in data) || isValidToken(data.receiverToken)) &&
+             isValidStatus(data.status) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time &&
+             data.expiresAt is int &&
+             data.expiresAt > 0 &&
+             (!('calleeJoinedAt' in data) || (data.calleeJoinedAt is timestamp && data.calleeJoinedAt <= request.time)) &&
+             (!('rejectedAt' in data) || (data.rejectedAt is timestamp && data.rejectedAt <= request.time)) &&
+             (!('offer' in data) || isValidSdp(data.offer, 'offer')) &&
+             (!('answer' in data) || isValidSdp(data.answer, 'answer'));
+    }
+
+    function isValidCandidate(data) {
+      return data.keys().hasAll(['sdpMLineIndex', 'candidate', 'createdAt']) &&
+             data.keys().hasOnly(['sdpMid', 'sdpMLineIndex', 'candidate', 'createdAt']) &&
+             (!('sdpMid' in data) || (data.sdpMid is string && data.sdpMid.size() <= 64)) &&
+             data.sdpMLineIndex is int &&
+             data.sdpMLineIndex >= 0 &&
+             data.sdpMLineIndex <= 16 &&
+             data.candidate is string &&
+             data.candidate.size() > 0 &&
+             data.candidate.size() <= 2048 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time;
+    }
+
+    match /rooms/{roomId} {
+      // Exact room lookup allowed; room enumeration strictly forbidden.
+      allow get: if isValidRoomId(roomId);
+      allow list: if false;
+
+      // Caller creates a fresh ephemeral room with bounded expiration (<= 2 hours).
+      allow create: if isValidRoomId(roomId) &&
+                       incoming().roomId == roomId &&
+                       incoming().keys().hasAll(['roomId', 'callerTag', 'status', 'createdAt', 'updatedAt', 'expiresAt']) &&
+                       incoming().keys().hasOnly(['roomId', 'callerTag', 'status', 'offer', 'createdAt', 'updatedAt', 'expiresAt']) &&
+                       incoming().status in ['WAITING', 'CONNECTING'] &&
+                       incoming().expiresAt > request.time.toMillis() &&
+                       incoming().expiresAt <= request.time.toMillis() + 7200000 &&
+                       isValidRoom(incoming());
+
+      // Action-based updates with terminal state lock, expiry enforcement, and immutable identifiers.
+      allow update: if isValidRoomId(roomId) &&
+                       isValidRoom(incoming()) &&
+                       !(existing().status in ['ENDED', 'REJECTED']) &&
+                       isNotExpired(existing()) &&
+                       incoming().roomId == existing().roomId &&
+                       incoming().callerTag == existing().callerTag &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().expiresAt == existing().expiresAt && (
+                         // Action 1: Caller publishes SDP offer once.
+                         (!('offer' in existing()) &&
+                          'offer' in incoming() &&
+                          isValidSdp(incoming().offer, 'offer') &&
+                          incoming().status in ['WAITING', 'CONNECTING'] &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['offer', 'status', 'updatedAt'])) ||
+                         // Action 2: Receiver claims room and triggers Incoming Call (RINGING) once.
+                         (!('receiverToken' in existing()) &&
+                          existing().status == 'WAITING' &&
+                          'receiverToken' in incoming() &&
+                          isValidToken(incoming().receiverToken) &&
+                          incoming().status == 'RINGING' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['receiverToken', 'status', 'calleeJoinedAt', 'updatedAt'])) ||
+                         // Action 3: Same receiver accepts incoming call (ACCEPTING).
+                         ('receiverToken' in existing() &&
+                          existing().status == 'RINGING' &&
+                          incoming().receiverToken == existing().receiverToken &&
+                          incoming().status == 'ACCEPTING' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['receiverToken', 'status', 'updatedAt'])) ||
+                         // Action 4: Same receiver publishes SDP answer once and transitions to CONNECTING.
+                         (!('answer' in existing()) &&
+                          'receiverToken' in existing() &&
+                          incoming().receiverToken == existing().receiverToken &&
+                          'answer' in incoming() &&
+                          isValidSdp(incoming().answer, 'answer') &&
+                          incoming().status in ['CONNECTING', 'CONNECTED'] &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['receiverToken', 'answer', 'status', 'updatedAt'])) ||
+                         // Action 5: Same receiver rejects incoming call (REJECTED - terminal).
+                         ('receiverToken' in existing() &&
+                          existing().status in ['RINGING', 'ACCEPTING'] &&
+                          incoming().receiverToken == existing().receiverToken &&
+                          incoming().status == 'REJECTED' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['receiverToken', 'status', 'rejectedAt', 'updatedAt'])) ||
+                         // Action 6: Connected/Ending status transitions.
+                         (incoming().status in ['CONNECTING', 'CONNECTED', 'ENDED'] &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+                       );
+
+      // Temporary room cleanup when call ends, is rejected, or expires.
+      allow delete: if isValidRoomId(roomId);
+
+      match /callerCandidates/{candidateId} {
+        allow get: if isValidRoomId(roomId) && isValidCandidateId(candidateId);
+        allow list: if isValidRoomId(roomId);
+        allow create: if isValidRoomId(roomId) &&
+                         isValidCandidateId(candidateId) &&
+                         isValidCandidate(incoming()) &&
+                         exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+                         !(get(/databases/$(database)/documents/rooms/$(roomId)).data.status in ['ENDED', 'REJECTED']) &&
+                         get(/databases/$(database)/documents/rooms/$(roomId)).data.expiresAt >= request.time.toMillis();
+        allow update: if false;
+        allow delete: if isValidRoomId(roomId) && isValidCandidateId(candidateId);
+      }
+
+      match /calleeCandidates/{candidateId} {
+        allow get: if isValidRoomId(roomId) && isValidCandidateId(candidateId);
+        allow list: if isValidRoomId(roomId);
+        allow create: if isValidRoomId(roomId) &&
+                         isValidCandidateId(candidateId) &&
+                         isValidCandidate(incoming()) &&
+                         exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+                         !(get(/databases/$(database)/documents/rooms/$(roomId)).data.status in ['ENDED', 'REJECTED']) &&
+                         get(/databases/$(database)/documents/rooms/$(roomId)).data.expiresAt >= request.time.toMillis();
+        allow update: if false;
+        allow delete: if isValidRoomId(roomId) && isValidCandidateId(candidateId);
+      }
+    }
+  }
+}

@@ -1,0 +1,100 @@
+{
+  "entities": {
+    "CallRoom": {
+      "title": "Call Room",
+      "description": "Ephemeral WebRTC signalling room keyed by a high-entropy 8-character room code. Contains no PII and is deleted when the call ends or is rejected.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "description": "8-character uppercase alphanumeric room code matching the document ID."
+        },
+        "callerTag": {
+          "type": "string",
+          "description": "Ephemeral temporary session label (e.g. 'Session-4K9P') with no user identity or PII."
+        },
+        "receiverToken": {
+          "type": "string",
+          "description": "Ephemeral token claiming the incoming call for a single receiver session."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["WAITING", "RINGING", "ACCEPTING", "CONNECTING", "CONNECTED", "REJECTED", "ENDED"],
+          "description": "Temporary signalling room lifecycle state."
+        },
+        "offer": {
+          "type": "object",
+          "description": "Caller SDP offer map containing 'type' ('offer') and 'sdp' string."
+        },
+        "answer": {
+          "type": "object",
+          "description": "Callee SDP answer map containing 'type' ('answer') and 'sdp' string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp() when caller creates the room."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp() on every state update."
+        },
+        "calleeJoinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp written with FieldValue.serverTimestamp() when callee joins incoming call."
+        },
+        "rejectedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp written with FieldValue.serverTimestamp() when callee rejects the call."
+        },
+        "expiresAt": {
+          "type": "number",
+          "description": "Epoch milliseconds after which the room is expired."
+        }
+      },
+      "required": ["roomId", "callerTag", "status", "createdAt", "updatedAt", "expiresAt"]
+    },
+    "IceCandidateRecord": {
+      "title": "ICE Candidate Record",
+      "description": "Ephemeral trickle-ICE candidate exchanged between caller and callee.",
+      "type": "object",
+      "properties": {
+        "sdpMid": {
+          "type": "string",
+          "description": "Media stream identification tag."
+        },
+        "sdpMLineIndex": {
+          "type": "integer",
+          "description": "Zero-based index of the media description in the SDP."
+        },
+        "candidate": {
+          "type": "string",
+          "description": "SDP candidate attribute string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["sdpMLineIndex", "candidate", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/CallRoom" },
+      "description": "Ephemeral WebRTC signalling rooms accessed strictly by exact room code (list disabled)."
+    },
+    "/rooms/{roomId}/callerCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidateRecord" },
+      "description": "Trickle-ICE candidates published by the caller peer."
+    },
+    "/rooms/{roomId}/calleeCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidateRecord" },
+      "description": "Trickle-ICE candidates published by the callee peer."
+    }
+  }
+}

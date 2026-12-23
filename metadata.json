@@ -1,0 +1,6 @@
+{
+  "name": "HOLOCALL",
+  "description": "Real-time Android-to-Android WebRTC video calling prototype using temporary Cloud Firestore signalling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
