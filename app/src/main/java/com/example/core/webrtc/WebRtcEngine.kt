@@ -60,7 +60,13 @@ class WebRtcEngine(
         val factoryInitialized = AtomicBoolean(false)
     }
 
-    private val eglBase: EglBase by lazy { EglBase.create() }
+    private val eglLock = Any()
+    @Volatile
+    private var eglBaseInstance: EglBase? = null
+    private val eglBase: EglBase
+        get() = eglBaseInstance ?: synchronized(eglLock) {
+            eglBaseInstance ?: EglBase.create().also { eglBaseInstance = it }
+        }
     val eglBaseContext: EglBase.Context
         get() = eglBase.eglBaseContext
 
@@ -363,7 +369,10 @@ class WebRtcEngine(
         closeCall()
         runCatching { peerConnectionFactory?.dispose() }
         peerConnectionFactory = null
-        runCatching { eglBase.release() }
+        synchronized(eglLock) {
+            runCatching { eglBaseInstance?.release() }
+            eglBaseInstance = null
+        }
     }
 
     private fun createCameraCapturer(): CameraVideoCapturer? {
