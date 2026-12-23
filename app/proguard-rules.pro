@@ -12,3 +12,11 @@
     @androidx.annotation.Keep <methods>;
 }
 -keepclassmembers class com.google.firebase.firestore.** { *; }
+
+# Keep MediaPipe Tasks Vision JNI/native bridge classes intact
+-keep class com.google.mediapipe.** { *; }
+-dontwarn com.google.mediapipe.**
+
+# Keep Google ARCore SDK native/JNI classes intact
+-keep class com.google.ar.core.** { *; }
+-dontwarn com.google.ar.core.**

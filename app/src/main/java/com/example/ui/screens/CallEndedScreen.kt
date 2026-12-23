@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -44,7 +45,8 @@ fun CallEndedScreen(
     phase: ConnectionPhase,
     reason: String?,
     onRetry: () -> Unit,
-    onBackHome: () -> Unit
+    onBackHome: () -> Unit,
+    onOpenNetworkSettings: (() -> Unit)? = null
 ) {
     BackHandler(onBack = onBackHome)
     val isRejected = phase == ConnectionPhase.REJECTED
@@ -135,6 +137,28 @@ fun CallEndedScreen(
                         )
                         Spacer(modifier = Modifier.size(8.dp))
                         Text(text = stringResource(R.string.action_retry))
+                    }
+                    if (onOpenNetworkSettings != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onOpenNetworkSettings,
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("ended_network_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text(
+                                text = stringResource(R.string.action_network_settings),
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                 }

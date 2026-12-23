@@ -78,6 +78,9 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  androidResources {
+    noCompress += "tflite"
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -132,6 +135,8 @@ dependencies {
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   implementation(libs.stream.webrtc.android)
+  implementation(libs.mediapipe.tasks.vision)
+  implementation(libs.google.ar.core)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

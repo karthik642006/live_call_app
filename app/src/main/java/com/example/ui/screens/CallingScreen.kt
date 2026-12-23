@@ -1,16 +1,20 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,10 +23,14 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -33,12 +41,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -49,13 +61,19 @@ import com.example.R
 import com.example.core.call.CallSessionState
 import com.example.core.call.ConnectionPhase
 import com.example.core.room.RoomCodeGenerator
+import com.example.core.segmentation.CustomBackgroundPreset
+import com.example.core.segmentation.SegmentationMetrics
+import com.example.core.segmentation.SegmentationRenderMode
 import com.example.ui.components.CallControlsBar
 import com.example.ui.components.ConnectionStatusBadge
 import com.example.ui.components.VideoSurface
+import com.example.ui.theme.HoloEmerald
 import com.example.ui.theme.HoloGlassSurface
+import com.example.ui.theme.MonoFontFamily
 import kotlinx.coroutines.delay
 import org.webrtc.EglBase
 import org.webrtc.VideoTrack
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -63,7 +81,14 @@ fun CallingScreen(
     session: CallSessionState,
     localVideoTrack: VideoTrack?,
     remoteVideoTrack: VideoTrack?,
+    previewBitmap: Bitmap?,
     eglBaseContext: EglBase.Context,
+    segmentationMode: SegmentationRenderMode,
+    backgroundPreset: CustomBackgroundPreset,
+    segmentationMetrics: SegmentationMetrics,
+    onSelectSegmentationMode: (SegmentationRenderMode) -> Unit,
+    onSelectBackgroundPreset: (CustomBackgroundPreset) -> Unit,
+    onEnterAr: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleCamera: () -> Unit,
     onSwitchCamera: () -> Unit,
@@ -73,6 +98,7 @@ fun CallingScreen(
 ) {
     BackHandler(onBack = onEndCall)
 
+    var showSegmentationPanel by remember { mutableStateOf(false) }
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
     LaunchedEffect(session.callConnectedAtMillis, session.phase) {
         val connectedAt = session.callConnectedAtMillis ?: return@LaunchedEffect
@@ -157,7 +183,7 @@ fun CallingScreen(
             }
         }
 
-        // Top overlay bar (status + room code + duration)
+        // Top overlay bar (status + AI BG pill + room code + duration)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -173,6 +199,68 @@ fun CallingScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val aiActive = segmentationMode != SegmentationRenderMode.ORIGINAL
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(100))
+                        .background(
+                            if (aiActive) MaterialTheme.colorScheme.primaryContainer else HoloGlassSurface
+                        )
+                        .border(
+                            1.dp,
+                            if (aiActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                            RoundedCornerShape(100)
+                        )
+                        .clickable { showSegmentationPanel = !showSegmentationPanel }
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("in_call_segmentation_pill"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = stringResource(R.string.cd_segmentation_toggle),
+                        tint = if (aiActive) HoloEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = if (aiActive && segmentationMetrics.avgInferenceMs > 0f) {
+                            String.format(Locale.US, "AI %.0fms", segmentationMetrics.avgInferenceMs)
+                        } else if (aiActive) {
+                            "AI ON"
+                        } else {
+                            "AI BG"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (aiActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                // Enter AR Telepresence mode CTA (enabled whenever remote media or connected call is ready)
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(100))
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(100))
+                        .clickable(onClick = onEnterAr)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("enter_ar_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ViewInAr,
+                        contentDescription = stringResource(R.string.cd_enter_ar),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.action_enter_ar),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
                 if (session.callConnectedAtMillis != null) {
                     val mins = elapsedSeconds / 60
                     val secs = elapsedSeconds % 60
@@ -205,7 +293,7 @@ fun CallingScreen(
             }
         }
 
-        // Draggable floating local preview window
+        // Draggable floating local preview window (supports live checkerboard verification in Mode B)
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -229,14 +317,26 @@ fun CallingScreen(
                 }
         ) {
             if (localVideoTrack != null && session.isCameraEnabled) {
-                VideoSurface(
-                    videoTrack = localVideoTrack,
-                    eglBaseContext = eglBaseContext,
-                    mirror = session.isFrontCamera,
-                    isOverlay = true,
-                    contentDescriptionText = stringResource(R.string.cd_local_video),
-                    modifier = Modifier.fillMaxSize()
-                )
+                if (segmentationMode == SegmentationRenderMode.BACKGROUND_REMOVED && previewBitmap != null) {
+                    TransparencyCheckerboard(modifier = Modifier.fillMaxSize())
+                    Image(
+                        bitmap = previewBitmap.asImageBitmap(),
+                        contentDescription = stringResource(R.string.cd_local_video),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { scaleX = if (session.isFrontCamera) -1f else 1f }
+                    )
+                } else {
+                    VideoSurface(
+                        videoTrack = localVideoTrack,
+                        eglBaseContext = eglBaseContext,
+                        mirror = session.isFrontCamera,
+                        isOverlay = true,
+                        contentDescriptionText = stringResource(R.string.cd_local_video),
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             } else {
                 Column(
                     modifier = Modifier
@@ -262,20 +362,135 @@ fun CallingScreen(
             }
         }
 
-        // Bottom floating glass dock respecting system navigation bar insets
-        CallControlsBar(
-            isMuted = session.isMuted,
-            isCameraEnabled = session.isCameraEnabled,
-            isSpeakerOn = session.isSpeakerOn,
-            onToggleMute = onToggleMute,
-            onToggleCamera = onToggleCamera,
-            onSwitchCamera = onSwitchCamera,
-            onToggleSpeaker = onToggleSpeaker,
-            onEndCall = onEndCall,
+        // Bottom floating AI Segmentation tray + CallControlsBar
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 18.dp)
-        )
+                .padding(horizontal = 12.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            AnimatedVisibility(visible = showSegmentationPanel) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 520.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(HoloGlassSurface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f), RoundedCornerShape(22.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.segmentation_preview_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (segmentationMetrics.avgInferenceMs > 0f) {
+                                String.format(
+                                    Locale.US,
+                                    "%s • %.1fms • %.0f FPS",
+                                    segmentationMetrics.delegate.label,
+                                    segmentationMetrics.avgInferenceMs,
+                                    segmentationMetrics.renderFps
+                                )
+                            } else {
+                                segmentationMetrics.delegate.label
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SegmentationRenderMode.entries.forEach { mode ->
+                            val selected = mode == segmentationMode
+                            val label = when (mode) {
+                                SegmentationRenderMode.ORIGINAL -> stringResource(R.string.segmentation_mode_original)
+                                SegmentationRenderMode.BACKGROUND_REMOVED -> stringResource(R.string.segmentation_mode_bg_removed)
+                                SegmentationRenderMode.CUSTOM_BACKGROUND -> stringResource(R.string.segmentation_mode_custom_bg)
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.surfaceVariant
+                                    )
+                                    .clickable { onSelectSegmentationMode(mode) }
+                                    .testTag("in_call_mode_${mode.name.lowercase()}")
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    if (segmentationMode == SegmentationRenderMode.CUSTOM_BACKGROUND) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CustomBackgroundPreset.entries.forEach { preset ->
+                                val selected = preset == backgroundPreset
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (selected) MaterialTheme.colorScheme.primaryContainer
+                                            else MaterialTheme.colorScheme.surfaceVariant
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (selected) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.outlineVariant,
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { onSelectBackgroundPreset(preset) }
+                                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = preset.displayName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            CallControlsBar(
+                isMuted = session.isMuted,
+                isCameraEnabled = session.isCameraEnabled,
+                isSpeakerOn = session.isSpeakerOn,
+                onToggleMute = onToggleMute,
+                onToggleCamera = onToggleCamera,
+                onSwitchCamera = onSwitchCamera,
+                onToggleSpeaker = onToggleSpeaker,
+                onEndCall = onEndCall
+            )
+        }
     }
 }

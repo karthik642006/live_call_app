@@ -17,6 +17,7 @@ import org.webrtc.Camera1Enumerator
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerator
 import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
@@ -26,6 +27,7 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsCollectorCallback
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
@@ -33,9 +35,18 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+data class WebRtcConnectionMetrics(
+    val inboundVideoFps: Float = 0f,
+    val totalBytesReceived: Long = 0L,
+    val rttMs: Float = 0f,
+    val packetsLost: Long = 0L
+)
 
 /**
  * Pure WebRTC peer connection & media engine.
@@ -79,11 +90,15 @@ class WebRtcEngine(
     private var audioSource: AudioSource? = null
     private var localVideoTrackInternal: VideoTrack? = null
     private var localAudioTrackInternal: AudioTrack? = null
+    private var arSyncDataChannel: DataChannel? = null
+    private var isCameraPausedForAr = false
+    private var cameraWasEnabledBeforeAr = true
 
     private val iceLock = Any()
     private val processedCandidateIds = mutableSetOf<String>()
     private val processedCandidateFingerprints = mutableSetOf<String>()
     private val pendingRemoteCandidates = mutableListOf<IceCandidateModel>()
+    private val bufferedLocalCandidates = mutableListOf<IceCandidateModel>()
     private var isRemoteDescriptionSet = false
     private val sessionLock = Any()
 
@@ -98,6 +113,12 @@ class WebRtcEngine(
 
     private val _localIceCandidates = MutableSharedFlow<IceCandidateModel>(extraBufferCapacity = 64)
     val localIceCandidates: SharedFlow<IceCandidateModel> = _localIceCandidates.asSharedFlow()
+
+    private val _incomingArControlMessages = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val incomingArControlMessages: SharedFlow<String> = _incomingArControlMessages.asSharedFlow()
+
+    private val _isDataChannelOpen = MutableStateFlow(false)
+    val isDataChannelOpen: StateFlow<Boolean> = _isDataChannelOpen.asStateFlow()
 
     private val _isFrontCamera = MutableStateFlow(true)
     val isFrontCamera: StateFlow<Boolean> = _isFrontCamera.asStateFlow()
@@ -153,6 +174,7 @@ class WebRtcEngine(
                 tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
                 bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
                 rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+                iceCandidatePoolSize = 4
             }
 
             val pc = factory.createPeerConnection(rtcConfig, peerObserver)
@@ -208,8 +230,50 @@ class WebRtcEngine(
         }
     }
 
+    /**
+     * Starts local camera capture routed through [ProcessingCapturerObserver] without
+     * opening a PeerConnection or microphone stream, for standalone AI segmentation verification.
+     */
+    fun startPreviewOnly(): Result<Unit> = synchronized(sessionLock) {
+        runCatching {
+            closeCall()
+            val factory = ensureFactory()
+            val capturer = createCameraCapturer()
+                ?: throw IllegalStateException("No camera device available for preview")
+            cameraCapturer = capturer
+            val textureHelper = SurfaceTextureHelper.create("HolocallPreviewCapture", eglBase.eglBaseContext)
+            surfaceTextureHelper = textureHelper
+            val newVideoSource = factory.createVideoSource(capturer.isScreencast)
+            videoSource = newVideoSource
+            val wrappedObserver = ProcessingCapturerObserver(
+                downstream = newVideoSource.capturerObserver,
+                processor = localFrameProcessor
+            )
+            processingObserver = wrappedObserver
+            capturer.initialize(textureHelper, appContext, wrappedObserver)
+            capturer.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS)
+
+            val newVideoTrack = factory.createVideoTrack(VIDEO_TRACK_ID, newVideoSource).apply {
+                setEnabled(true)
+            }
+            localVideoTrackInternal = newVideoTrack
+            _localVideoTrack.value = newVideoTrack
+            _isCameraEnabled.value = true
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to start local segmentation preview", err)
+            closeCall()
+        }
+    }
+
     suspend fun createOffer(): Result<SessionDescriptionModel> = runCatching {
         val pc = peerConnection ?: throw IllegalStateException("PeerConnection not ready")
+        if (arSyncDataChannel == null) {
+            val init = DataChannel.Init().apply {
+                ordered = true
+                negotiated = false
+            }
+            pc.createDataChannel("holocall_ar_sync", init)?.let { attachDataChannel(it) }
+        }
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
@@ -291,12 +355,28 @@ class WebRtcEngine(
         }
     }
 
+    fun drainBufferedLocalCandidates(): List<IceCandidateModel> = synchronized(iceLock) {
+        val list = bufferedLocalCandidates.toList()
+        bufferedLocalCandidates.clear()
+        list
+    }
+
+    fun restartIce() {
+        runCatching { peerConnection?.restartIce() }
+            .onFailure { Log.w(TAG, "Unable to trigger ICE restart", it) }
+    }
+
     fun setMuted(muted: Boolean) {
         localAudioTrackInternal?.setEnabled(!muted)
         _isMuted.value = muted
     }
 
     fun setCameraEnabled(enabled: Boolean) {
+        if (isCameraPausedForAr && enabled) {
+            // Delay resuming WebRTC capturer until ARCore releases the physical camera.
+            cameraWasEnabledBeforeAr = true
+            return
+        }
         localVideoTrackInternal?.setEnabled(enabled)
         _isCameraEnabled.value = enabled
         val capturer = cameraCapturer ?: return
@@ -311,7 +391,89 @@ class WebRtcEngine(
         }
     }
 
+    /**
+     * Releases the WebRTC Camera2 capture session while ARCore owns the rear camera,
+     * keeping audio and incoming remote video active.
+     */
+    fun pauseLocalCameraForAr(): Unit = synchronized(sessionLock) {
+        if (isCameraPausedForAr) return
+        cameraWasEnabledBeforeAr = _isCameraEnabled.value
+        isCameraPausedForAr = true
+        localVideoTrackInternal?.setEnabled(false)
+        _isCameraEnabled.value = false
+        runCatching { cameraCapturer?.stopCapture() }
+            .onFailure { Log.w(TAG, "Failed stopping capturer before AR session", it) }
+    }
+
+    /**
+     * Restores WebRTC camera capture if it was active prior to entering AR mode.
+     */
+    fun resumeLocalCameraAfterAr(): Unit = synchronized(sessionLock) {
+        if (!isCameraPausedForAr) return
+        isCameraPausedForAr = false
+        if (cameraWasEnabledBeforeAr) {
+            localVideoTrackInternal?.setEnabled(true)
+            _isCameraEnabled.value = true
+            runCatching { cameraCapturer?.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS) }
+                .onFailure { Log.w(TAG, "Failed restoring WebRTC camera after AR", it) }
+        }
+    }
+
+    fun sendArControlMessage(payload: String): Boolean {
+        val dc = arSyncDataChannel ?: return false
+        if (dc.state() != DataChannel.State.OPEN) return false
+        val bytes = payload.toByteArray(StandardCharsets.UTF_8)
+        val buffer = DataChannel.Buffer(ByteBuffer.wrap(bytes), false)
+        return runCatching { dc.send(buffer) }.getOrDefault(false)
+    }
+
+    suspend fun queryConnectionMetrics(): WebRtcConnectionMetrics = suspendCancellableCoroutine { cont ->
+        val pc = peerConnection
+        if (pc == null) {
+            if (cont.isActive) cont.resume(WebRtcConnectionMetrics())
+            return@suspendCancellableCoroutine
+        }
+        pc.getStats(RTCStatsCollectorCallback { report ->
+            var fps = 0f
+            var bytes = 0L
+            var rttMs = 0f
+            var lost = 0L
+            report.statsMap.values.forEach { stats ->
+                when (stats.type) {
+                    "inbound-rtp" -> {
+                        val kind = stats.members["kind"] as? String ?: stats.members["mediaType"] as? String
+                        if (kind == "video") {
+                            (stats.members["framesPerSecond"] as? Number)?.let { fps = it.toFloat() }
+                            (stats.members["bytesReceived"] as? Number)?.let { bytes += it.toLong() }
+                            (stats.members["packetsLost"] as? Number)?.let { lost += it.toLong() }
+                        }
+                    }
+                    "candidate-pair" -> {
+                        val nominated = stats.members["nominated"] as? Boolean == true
+                        val state = stats.members["state"] as? String
+                        if (nominated || state == "succeeded") {
+                            (stats.members["currentRoundTripTime"] as? Number)?.let { rttSec ->
+                                rttMs = rttSec.toFloat() * 1000f
+                            }
+                        }
+                    }
+                }
+            }
+            if (cont.isActive) {
+                cont.resume(
+                    WebRtcConnectionMetrics(
+                        inboundVideoFps = fps,
+                        totalBytesReceived = bytes,
+                        rttMs = rttMs,
+                        packetsLost = lost
+                    )
+                )
+            }
+        })
+    }
+
     fun switchCamera() {
+        if (isCameraPausedForAr) return
         val capturer = cameraCapturer ?: return
         capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
             override fun onCameraSwitchDone(isFrontCamera: Boolean) {
@@ -328,14 +490,23 @@ class WebRtcEngine(
         synchronized(iceLock) {
             isRemoteDescriptionSet = false
             pendingRemoteCandidates.clear()
+            bufferedLocalCandidates.clear()
             processedCandidateIds.clear()
             processedCandidateFingerprints.clear()
         }
 
         _remoteVideoTrack.value = null
         _localVideoTrack.value = null
+        _isDataChannelOpen.value = false
+        isCameraPausedForAr = false
+        cameraWasEnabledBeforeAr = true
 
         processingObserver = null
+
+        runCatching { arSyncDataChannel?.unregisterObserver() }
+        runCatching { arSyncDataChannel?.close() }
+        runCatching { arSyncDataChannel?.dispose() }
+        arSyncDataChannel = null
 
         runCatching { cameraCapturer?.stopCapture() }
         runCatching { cameraCapturer?.dispose() }
@@ -375,6 +546,27 @@ class WebRtcEngine(
         }
     }
 
+    private fun attachDataChannel(dc: DataChannel) {
+        runCatching { arSyncDataChannel?.unregisterObserver() }
+        arSyncDataChannel = dc
+        _isDataChannelOpen.value = dc.state() == DataChannel.State.OPEN
+        dc.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) = Unit
+
+            override fun onStateChange() {
+                _isDataChannelOpen.value = dc.state() == DataChannel.State.OPEN
+            }
+
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                val msgBuf = buffer?.data ?: return
+                val bytes = ByteArray(msgBuf.remaining())
+                msgBuf.get(bytes)
+                val text = String(bytes, StandardCharsets.UTF_8)
+                _incomingArControlMessages.tryEmit(text)
+            }
+        })
+    }
+
     private fun createCameraCapturer(): CameraVideoCapturer? {
         val enumerator: CameraEnumerator = if (Camera2Enumerator.isSupported(appContext)) {
             Camera2Enumerator(appContext)
@@ -393,13 +585,15 @@ class WebRtcEngine(
     private val peerObserver = object : PeerConnection.Observer {
         override fun onIceCandidate(candidate: IceCandidate?) {
             candidate ?: return
-            _localIceCandidates.tryEmit(
-                IceCandidateModel(
-                    sdpMid = candidate.sdpMid,
-                    sdpMLineIndex = candidate.sdpMLineIndex,
-                    candidate = candidate.sdp
-                )
+            val model = IceCandidateModel(
+                sdpMid = candidate.sdpMid,
+                sdpMLineIndex = candidate.sdpMLineIndex,
+                candidate = candidate.sdp
             )
+            synchronized(iceLock) {
+                bufferedLocalCandidates.add(model)
+            }
+            _localIceCandidates.tryEmit(model)
         }
 
         override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
@@ -430,7 +624,10 @@ class WebRtcEngine(
         override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
         override fun onAddStream(stream: MediaStream?) = Unit
         override fun onRemoveStream(stream: MediaStream?) = Unit
-        override fun onDataChannel(dataChannel: org.webrtc.DataChannel?) = Unit
+        override fun onDataChannel(dataChannel: DataChannel?) {
+            dataChannel ?: return
+            attachDataChannel(dataChannel)
+        }
         override fun onRenegotiationNeeded() = Unit
     }
 

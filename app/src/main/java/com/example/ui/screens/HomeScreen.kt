@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -37,14 +38,18 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.segmentation.SegmentationRenderMode
 import com.example.ui.components.HoloBackground
 import com.example.ui.components.IceModeChip
 
 @Composable
 fun HomeScreen(
     hasTurnConfigured: Boolean,
+    segmentationMode: SegmentationRenderMode,
     onCreateCallClick: () -> Unit,
-    onJoinCallClick: () -> Unit
+    onJoinCallClick: () -> Unit,
+    onOpenSegmentationPreview: () -> Unit,
+    onOpenNetworkSettings: () -> Unit = {}
 ) {
     HoloBackground(showRings = true) {
         Box(
@@ -55,7 +60,10 @@ fun HomeScreen(
         ) {
             IceModeChip(
                 hasTurnConfigured = hasTurnConfigured,
-                modifier = Modifier.align(Alignment.TopEnd)
+                onClick = onOpenNetworkSettings,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .testTag("ice_mode_chip")
             )
 
             Column(
@@ -145,6 +153,36 @@ fun HomeScreen(
                     Spacer(modifier = Modifier.size(10.dp))
                     Text(
                         text = stringResource(R.string.action_join_call),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                OutlinedButton(
+                    onClick = onOpenSegmentationPreview,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        contentColor = MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("open_segmentation_preview_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.size(10.dp))
+                    Text(
+                        text = if (segmentationMode == SegmentationRenderMode.ORIGINAL) {
+                            stringResource(R.string.action_segmentation_preview)
+                        } else {
+                            "${stringResource(R.string.action_segmentation_preview)} • ON"
+                        },
                         style = MaterialTheme.typography.labelLarge
                     )
                 }

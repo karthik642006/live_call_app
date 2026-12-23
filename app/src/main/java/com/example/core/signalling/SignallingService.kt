@@ -11,7 +11,8 @@ interface SignallingService {
     suspend fun createRoom(
         roomId: String,
         callerTag: String,
-        expiresAtMillis: Long
+        expiresAtMillis: Long,
+        offer: SessionDescriptionModel? = null
     ): Result<Unit>
 
     suspend fun getRoom(roomId: String): Result<RoomSession?>

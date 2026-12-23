@@ -29,9 +29,34 @@ class RoomManager(
     private val signallingService: SignallingService
 ) {
     private companion object {
-        const val ROOM_TTL_MILLIS = 15L * 60L * 1000L // 15 minutes max abandoned TTL
+        const val ROOM_TTL_MILLIS = 90L * 60L * 1000L // 90 minutes TTL (within 2h Firestore rule cap)
         const val MAX_COLLISION_RETRIES = 4
         const val TERMINAL_GRACE_MILLIS = 450L
+    }
+
+    suspend fun allocateUniqueRoomCode(): Result<CreatedRoom> {
+        repeat(MAX_COLLISION_RETRIES) {
+            val code = RoomCodeGenerator.generate()
+            val callerTag = RoomCodeGenerator.generateCallerTag()
+            val existing = signallingService.getRoom(code)
+            if (existing.isSuccess && existing.getOrNull() == null) {
+                return Result.success(CreatedRoom(roomId = code, callerTag = callerTag))
+            } else if (existing.isFailure) {
+                return Result.failure(
+                    existing.exceptionOrNull() ?: IllegalStateException("Failed to reach signalling service")
+                )
+            }
+        }
+        return Result.failure(IllegalStateException("Could not allocate a unique room code. Please retry."))
+    }
+
+    suspend fun createRoomWithOffer(
+        roomId: String,
+        callerTag: String,
+        offer: com.example.core.signalling.SessionDescriptionModel
+    ): Result<Unit> {
+        val expiresAt = System.currentTimeMillis() + ROOM_TTL_MILLIS
+        return signallingService.createRoom(roomId, callerTag, expiresAt, offer)
     }
 
     suspend fun createUniqueRoom(): Result<CreatedRoom> {

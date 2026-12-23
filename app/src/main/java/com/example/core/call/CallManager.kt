@@ -1,5 +1,6 @@
 package com.example.core.call
 
+import android.util.Log
 import com.example.core.media.AudioRouteManager
 import com.example.core.room.JoinRoomValidationError
 import com.example.core.room.RoomCodeGenerator
@@ -97,6 +98,7 @@ class CallManager(
     private var latestObservedOffer: SessionDescriptionModel? = null
     private var remoteAnswerApplied = false
     private var hasEverConnected = false
+    private var iceRestartAttempted = false
     private val isCleaningUp = AtomicBoolean(false)
     private val generationCounter = AtomicLong(0L)
 
@@ -135,7 +137,7 @@ class CallManager(
             hasTurnConfigured = webRtcEngine.hasTurnConfigured
         )
 
-        val created = roomManager.createUniqueRoom().getOrElse { err ->
+        val allocated = roomManager.allocateUniqueRoomCode().getOrElse { err ->
             if (gen != generationCounter.get()) return
             _sessionState.update {
                 it.copy(
@@ -145,22 +147,19 @@ class CallManager(
             }
             return
         }
-        if (gen != generationCounter.get()) {
-            roomManager.deleteRoomImmediately(created.roomId)
-            return
-        }
+        if (gen != generationCounter.get()) return
 
         _sessionState.update {
             it.copy(
-                roomId = created.roomId,
-                callerTag = created.callerTag
+                roomId = allocated.roomId,
+                callerTag = allocated.callerTag,
+                hasTurnConfigured = webRtcEngine.hasTurnConfigured
             )
         }
 
         audioRouteManager.startCallAudio(speakerOn = true)
         val started = webRtcEngine.startSession()
         if (started.isFailure) {
-            roomManager.deleteRoomImmediately(created.roomId)
             audioRouteManager.stopCallAudio()
             if (gen != generationCounter.get()) return
             _sessionState.update {
@@ -172,12 +171,9 @@ class CallManager(
             return
         }
 
-        startLocalIcePump(created.roomId, PeerRole.CALLER, gen)
-        observeIceConnectionState(created.roomId, gen)
-
         val offer = webRtcEngine.createOffer().getOrElse { err ->
             cleanupCall(
-                deleteRoom = true,
+                deleteRoom = false,
                 notifyRemote = false,
                 terminalPhase = ConnectionPhase.FAILED,
                 endReason = null,
@@ -188,10 +184,10 @@ class CallManager(
         if (gen != generationCounter.get()) return
 
         latestObservedOffer = offer
-        val published = signallingService.publishOffer(created.roomId, offer)
+        val published = roomManager.createRoomWithOffer(allocated.roomId, allocated.callerTag, offer)
         if (published.isFailure) {
             cleanupCall(
-                deleteRoom = true,
+                deleteRoom = false,
                 notifyRemote = false,
                 terminalPhase = ConnectionPhase.FAILED,
                 endReason = null,
@@ -199,12 +195,19 @@ class CallManager(
             )
             return
         }
+        if (gen != generationCounter.get()) {
+            roomManager.deleteRoomImmediately(allocated.roomId)
+            return
+        }
+
+        startLocalIcePump(allocated.roomId, PeerRole.CALLER, gen)
+        observeIceConnectionState(allocated.roomId, gen)
 
         _sessionState.update { it.copy(phase = ConnectionPhase.WAITING_FOR_RECEIVER) }
-        startRemoteIceObserver(created.roomId, PeerRole.CALLER, gen)
-        startRoomObserver(created.roomId, PeerRole.CALLER, gen)
+        startRemoteIceObserver(allocated.roomId, PeerRole.CALLER, gen)
+        startRoomObserver(allocated.roomId, PeerRole.CALLER, gen)
         startCallTimeout(
-            roomId = created.roomId,
+            roomId = allocated.roomId,
             timeoutMillis = WAITING_ROOM_TIMEOUT_MILLIS,
             gen = gen,
             timeoutMessage = "No one joined the call in time. Temporary room expired."
@@ -423,10 +426,23 @@ class CallManager(
 
     private fun startLocalIcePump(roomId: String, role: PeerRole, gen: Long) {
         localIceJob?.cancel()
+        val buffered = webRtcEngine.drainBufferedLocalCandidates()
+        val sentFingerprints = HashSet<String>(32)
         localIceJob = scope.launch {
+            buffered.forEach { candidate ->
+                if (gen == generationCounter.get() && sentFingerprints.add(candidate.fingerprint)) {
+                    launch {
+                        signallingService.sendIceCandidate(roomId, role, candidate)
+                    }
+                }
+            }
             webRtcEngine.localIceCandidates.collect { candidate ->
                 if (gen != generationCounter.get()) return@collect
-                signallingService.sendIceCandidate(roomId, role, candidate)
+                if (sentFingerprints.add(candidate.fingerprint)) {
+                    launch {
+                        signallingService.sendIceCandidate(roomId, role, candidate)
+                    }
+                }
             }
         }
     }
@@ -437,6 +453,7 @@ class CallManager(
             signallingService.observeRemoteCandidates(roomId, localRole)
                 .catch { err ->
                     if (err is CancellationException) throw err
+                    Log.w("CallManager", "Remote ICE observer error for room $roomId", err)
                 }
                 .collect { candidate ->
                     if (gen != generationCounter.get()) return@collect
@@ -620,18 +637,41 @@ class CallManager(
                     }
 
                     PeerConnection.IceConnectionState.FAILED -> {
-                        disconnectTimerJob?.cancel()
-                        cleanupCall(
-                            deleteRoom = true,
-                            notifyRemote = true,
-                            terminalPhase = ConnectionPhase.FAILED,
-                            endReason = null,
-                            errorMessage = if (webRtcEngine.hasTurnConfigured) {
-                                "Could not establish a media connection across these networks."
-                            } else {
-                                "Direct connection failed. Configure a TURN server for strict mobile NATs."
+                        if (!hasEverConnected && !iceRestartAttempted) {
+                            iceRestartAttempted = true
+                            _sessionState.update { it.copy(phase = ConnectionPhase.CONNECTING) }
+                            webRtcEngine.restartIce()
+                            disconnectTimerJob?.cancel()
+                            disconnectTimerJob = scope.launch {
+                                delay(4_000L)
+                                if (gen == generationCounter.get() && !hasEverConnected) {
+                                    cleanupCall(
+                                        deleteRoom = true,
+                                        notifyRemote = true,
+                                        terminalPhase = ConnectionPhase.FAILED,
+                                        endReason = null,
+                                        errorMessage = if (webRtcEngine.hasTurnConfigured) {
+                                            "Could not establish a media connection across these networks."
+                                        } else {
+                                            "Direct connection failed across these networks. Tap Network Settings on Home to add a TURN relay for mobile data or strict routers."
+                                        }
+                                    )
+                                }
                             }
-                        )
+                        } else {
+                            disconnectTimerJob?.cancel()
+                            cleanupCall(
+                                deleteRoom = true,
+                                notifyRemote = true,
+                                terminalPhase = ConnectionPhase.FAILED,
+                                endReason = null,
+                                errorMessage = if (webRtcEngine.hasTurnConfigured) {
+                                    "Could not establish a media connection across these networks."
+                                } else {
+                                    "Direct connection failed across these networks. Tap Network Settings on Home to add a TURN relay for mobile data or strict routers."
+                                }
+                            )
+                        }
                     }
 
                     else -> Unit
@@ -702,6 +742,10 @@ class CallManager(
 
     fun clearValidationError() {
         _sessionState.update { it.copy(validationError = null, errorMessage = null) }
+    }
+
+    fun refreshIceConfigState() {
+        _sessionState.update { it.copy(hasTurnConfigured = webRtcEngine.hasTurnConfigured) }
     }
 
     fun returnToHome() {
@@ -780,6 +824,7 @@ class CallManager(
         latestObservedOffer = null
         remoteAnswerApplied = false
         hasEverConnected = false
+        iceRestartAttempted = false
     }
 
     fun destroy() {

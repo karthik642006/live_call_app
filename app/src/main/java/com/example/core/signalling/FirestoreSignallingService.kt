@@ -51,18 +51,25 @@ class FirestoreSignallingService(
     override suspend fun createRoom(
         roomId: String,
         callerTag: String,
-        expiresAtMillis: Long
+        expiresAtMillis: Long,
+        offer: SessionDescriptionModel?
     ): Result<Unit> {
         val path = "$COLLECTION_ROOMS/$roomId"
+        if (offer != null && (offer.sdp.isBlank() || offer.sdp.length > MAX_SDP_BYTES)) {
+            return Result.failure(IllegalArgumentException("Invalid SDP offer size"))
+        }
         return runCatchingFirestore("create", path) {
-            val payload = mapOf(
-                "roomId" to roomId,
-                "callerTag" to callerTag,
-                "status" to RoomStatus.WAITING.wireValue,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp(),
-                "expiresAt" to expiresAtMillis
-            )
+            val payload = buildMap<String, Any> {
+                put("roomId", roomId)
+                put("callerTag", callerTag)
+                put("status", RoomStatus.WAITING.wireValue)
+                put("createdAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
+                put("expiresAt", expiresAtMillis)
+                if (offer != null) {
+                    put("offer", mapOf("type" to "offer", "sdp" to offer.sdp))
+                }
+            }
             roomDoc(roomId).set(payload).await()
         }
     }
